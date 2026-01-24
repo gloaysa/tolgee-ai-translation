@@ -1,0 +1,9 @@
+click
+colorama
+requests
+pydantic
+pydantic-settings
+groq
+tenacity
+tqdm
+python-dotenv

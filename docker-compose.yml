@@ -1,0 +1,55 @@
+version: '3.9'
+
+services:
+  tolgee:
+    image: tolgee/tolgee:latest
+    container_name: tolgee-server
+    ports:
+      - "8080:8080"
+    environment:
+      # Database configuration - H2 file-based storage
+      - TOLGEE_DB_HOST=localhost
+      - TOLGEE_DB_PORT=5432
+      - TOLGEE_DB_NAME=tolgee
+      - TOLGEE_DB_USERNAME=tolgee
+      - TOLGEE_DB_PASSWORD=tolgee
+      
+      # Use H2 database (file-based, no external DB needed)
+      - SPRING_DATASOURCE_URL=jdbc:h2:file:/data/tolgee;AUTO_SERVER=TRUE
+      - SPRING_DATASOURCE_DRIVER_CLASS_NAME=org.h2.Driver
+      
+      # Authentication and security
+      - TOLGEE_AUTHENTICATION_ENABLED=true
+      - TOLGEE_AUTHENTICATION_JWT_SECRET=this_is_a_secret_change_it_in_production_please
+      
+      # Initial admin user (you can login with these credentials)
+      - TOLGEE_AUTHENTICATION_INITIAL_USERNAME=admin
+      - TOLGEE_AUTHENTICATION_INITIAL_PASSWORD=admin
+      
+      # API rate limiting
+      - TOLGEE_RATE_LIMIT_GLOBAL_LIMIT=1000
+      
+      # File storage
+      - TOLGEE_FILE_STORAGE_FS_DATA_PATH=/data
+      
+      # SMTP (optional - for email notifications)
+      # - TOLGEE_SMTP_HOST=smtp.example.com
+      # - TOLGEE_SMTP_PORT=587
+      # - TOLGEE_SMTP_USERNAME=your-email@example.com
+      # - TOLGEE_SMTP_PASSWORD=your-password
+      # - TOLGEE_SMTP_FROM=noreply@example.com
+      
+    volumes:
+      # Persist data and database
+      - tolgee_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+volumes:
+  tolgee_data:
+    driver: local
