@@ -50,6 +50,16 @@ class Settings(BaseSettings):
         default=3, description="Maximum number of retries for failed API calls"
     )
 
+    # Rate limiting
+    tolgee_requests_per_second: int = Field(
+        default=10, description="Maximum number of requests per second to Tolgee API"
+    )
+
+    # Pagination
+    tolgee_page_size: int = Field(
+        default=50, description="Number of keys per page when fetching from Tolgee"
+    )
+
     # Label configuration
     review_label: str = Field(
         default="ai-review", description="Label to add to AI-translated keys"

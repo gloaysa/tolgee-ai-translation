@@ -10,9 +10,16 @@ This module provides a wrapper around the Tolgee REST API for:
 
 import logging
 import json
+import time
 import requests
 from typing import Dict, List, Optional, Any
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from tenacity import (
+    retry,
+    Retrying,
+    stop_after_attempt,
+    wait_exponential,
+    retry_if_exception_type,
+)
 
 from config import get_settings
 
@@ -45,78 +52,89 @@ class TolgeeClient:
             "X-API-Key": self.api_key,
             "Content-Type": "application/json"
         })
-    
-    def _make_request(
-        self,
-        method: str,
-        endpoint: str,
-        **kwargs
-    ) -> requests.Response:
-        """
-        Make an API request with standard error handling.
-        
-        Args:
-            method: HTTP method (GET, POST, PUT, etc.)
-            endpoint: API endpoint path (relative to base URL)
-            **kwargs: Additional arguments for the requests library
-            
-        Returns:
-            The Response object
-            
-        Raises:
-            TolgeeAPIError: If the API request fails or returns an error status
-        """
-    # LEARNING NOTE: The @retry decorator automatically retries this function if it crashes.
-    # stop=stop_after_attempt(3) -> Give up after 3 tries.
-    # wait=wait_exponential(...) -> Wait 2s, then 4s, then 8s between retries (polite to the server).
-    # retry=retry_if_exception_type(...) -> Only retry on network errors, not if our code is wrong.
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_exception_type(TolgeeAPIError)
-    )
-    def _make_request(self, method: str, endpoint: str, **kwargs) -> requests.Response:
-        """
-        Central method for making API requests with logging and error handling.
-        """
-        url = f"{self.base_url}{endpoint}"
-        
-        # LEARNING NOTE: We use logger.debug for verbose details that might spam the console,
-        # but are super useful for finding bugs.
-        logger.debug(f"API Request: {method} {url}")
-        if 'json' in kwargs:
-             # Log a truncated version of payload to see what we are sending without spamming
-            payload_str = json.dumps(kwargs['json'])
-            logger.debug(f"Payload head: {payload_str[:200]}...")
 
-        try:
-            response = self.session.request(method, url, **kwargs)
-            response.raise_for_status()
-            
-            logger.debug(f"API Response: {response.status_code} (Size: {len(response.content)} bytes)")
-            
-            # Only log text/json bodies to avoid dumping binary data (like ZIPs)
-            content_type = response.headers.get("Content-Type", "")
-            if response.content and ("json" in content_type or "text" in content_type):
-                logger.debug(f"Response Body: {response.text}")
-            return response
-            
-        except requests.exceptions.HTTPError as e:
-            # Handle HTTP errors specifically to extract Tolgee error messages
-            error_msg = f"Tolgee API error: {e}"
-            if e.response is not None:
+        # Caching
+        self._languages_cache: Optional[tuple[float, List[Dict[str, Any]]]] = None
+
+
+    
+    _last_request_time: float = 0.0
+
+    def _rate_limit(self) -> None:
+        min_interval = 1.0 / self.settings.tolgee_requests_per_second
+        now = time.monotonic()
+        elapsed = now - self.__class__._last_request_time
+        if elapsed < min_interval:
+            sleep_time = min_interval - elapsed
+            logger.debug(f"Rate limiting: sleeping {sleep_time:.3f}s")
+            time.sleep(sleep_time)
+        self.__class__._last_request_time = time.monotonic()
+
+    def _log_retry(self, retry_state) -> None:
+        logger.warning(
+            f"Retry {retry_state.attempt_number}/{self.settings.max_retries} "
+            f"after error: {retry_state.outcome.exception()}"
+        )
+
+    def _make_request(
+        self, method: str, endpoint: str, **kwargs
+    ) -> requests.Response:
+        for attempt in Retrying(
+            stop=stop_after_attempt(self.settings.max_retries),
+            wait=wait_exponential(multiplier=1, min=2, max=10),
+            retry=retry_if_exception_type(TolgeeAPIError),
+            before_sleep=self._log_retry,
+        ):
+            with attempt:
+                self._rate_limit()
+
+                url = f"{self.base_url}{endpoint}"
+
+                logger.debug(f"API Request: {method} {url}")
+                if "json" in kwargs:
+                    payload_str = json.dumps(kwargs["json"])
+                    logger.debug(f"Payload head: {payload_str[:200]}...")
+
                 try:
-                    error_data = e.response.json()
-                    error_msg = f"Tolgee API error: {error_data}"
-                except Exception:
-                    error_msg = f"Tolgee API error: {e.response.text}"
-            logger.error(error_msg)
-            raise TolgeeAPIError(error_msg) from e
-        except requests.exceptions.RequestException as e:
-            # Handle other request errors (connection, timeout, etc.)
-            error_msg = f"Request failed: {e}"
-            logger.error(error_msg)
-            raise TolgeeAPIError(error_msg) from e
+                    response = self.session.request(method, url, **kwargs)
+                    response.raise_for_status()
+
+                    logger.debug(
+                        f"API Response: {response.status_code} "
+                        f"(Size: {len(response.content)} bytes)"
+                    )
+
+                    content_type = response.headers.get("Content-Type", "")
+                    if response.content and (
+                        "json" in content_type or "text" in content_type
+                    ):
+                        logger.debug(f"Response Body: {response.text}")
+                    return response
+
+                except requests.exceptions.HTTPError as e:
+                    error_msg = f"Tolgee API error: {e}"
+                    if e.response is not None:
+                        if e.response.status_code == 429:
+                            retry_after = int(
+                                e.response.headers.get("Retry-After", 5)
+                            )
+                            logger.warning(
+                                f"Rate limited (429). Waiting {retry_after}s."
+                            )
+                            time.sleep(retry_after)
+                        try:
+                            error_data = e.response.json()
+                            error_msg = f"Tolgee API error: {error_data}"
+                        except Exception:
+                            error_msg = (
+                                f"Tolgee API error: {e.response.text}"
+                            )
+                    logger.error(error_msg)
+                    raise TolgeeAPIError(error_msg) from e
+                except requests.exceptions.RequestException as e:
+                    error_msg = f"Request failed: {e}"
+                    logger.error(error_msg)
+                    raise TolgeeAPIError(error_msg) from e
     
     @retry(
         stop=stop_after_attempt(3),
@@ -139,8 +157,8 @@ class TolgeeClient:
             List of key objects with their translations.
         """
         params = {
-            "size": 5,     # Reduced page size as requested for testing pagination
-            "page": 0      # Start at page 0
+            "size": self.settings.tolgee_page_size,
+            "page": 0,
         }
         
         if languages:
@@ -199,11 +217,11 @@ class TolgeeClient:
         base_lang = self.settings.base_language
         
         params = {
-            "size": 5,     # Batch size matches request
+            "size": self.settings.tolgee_page_size,
             "page": 0,
             "languages": f"{base_lang},{language}",
             "filterUntranslatedAny": "true",
-            "sort": "keyId,asc" # Determine order clearly
+            "sort": "keyId,asc",
         }
         
         endpoint = f"/v2/projects/{self.project_id}/translations"
@@ -284,23 +302,21 @@ class TolgeeClient:
             all_untranslated.update(batch)
         return all_untranslated
     
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_exception_type(requests.exceptions.RequestException)
-    )
     def upload_translations(
         self,
         language: str,
         translations: List[Dict[str, Any]]
     ) -> None:
         """
-        Uploads a batch of translated keys to Tolgee, item by item.
+        Uploads translations to Tolgee key by key.
+        
+        Uses individual POST per key (with PUT fallback) since Tolgee's API
+        does not support batch uploads. Rate limiting in _make_request
+        prevents overwhelming the server.
         
         Args:
             language: The target language code
             translations: List of dicts, each containing {'name': key_name, 'text': translated_text}
-                          (Uses key name to match/update translations)
         """
         if not translations:
             logger.info("No translations to upload")
@@ -310,42 +326,31 @@ class TolgeeClient:
         
         endpoint = f"/v2/projects/{self.project_id}/translations"
         
-        # Iterate and update each key individually to ensure reliability
         for item in translations:
-            key_name = item['name']
-            text = item['text']
-            
-            # Payload to update/set translation for a specific key
+            key_name = item["name"]
             payload = {
                 "key": key_name,
-                "translations": {
-                    language: text
-                }
+                "translations": {language: item["text"]},
             }
-            
             try:
-                # PUT requests usually update existing keys in Tolgee
                 self._make_request("POST", endpoint, json=payload)
-            except TolgeeAPIError as e:
-                # If POST fails (e.g. key exists?), try PUT
-                logger.info(f"POST failed for {key_name}, trying PUT... ({e})")
+            except TolgeeAPIError:
+                logger.info(f"POST failed for {key_name}, trying PUT...")
                 try:
                     self._make_request("PUT", endpoint, json=payload)
                 except Exception as put_error:
-                    logger.error(f"Failed to upload translation for key '{key_name}': {put_error}")
-            except Exception as e:
-                logger.error(f"Failed to upload translation for key '{key_name}': {e}")
+                    logger.error(
+                        f"Failed to upload translation for key '{key_name}': {put_error}"
+                    )
                 
         logger.info(f"Finished uploading translations for {language}")
     
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_exception_type(requests.exceptions.RequestException)
-    )
     def add_label_to_keys(self, key_ids: List[int], label: str) -> None:
         """
         Adds a tag/label to a list of keys (by ID) to mark them for review.
+        
+        Uses per-key requests since Tolgee lacks a batch tagging endpoint.
+        Rate limiting in _make_request prevents overwhelming the server.
         
         Args:
             key_ids: List of key IDs (integers)
@@ -372,15 +377,25 @@ class TolgeeClient:
         """
         Get list of all languages configured in the Tolgee project.
         
+        Results are cached for 5 minutes since languages rarely change.
+        
         Returns:
             List of language objects, each containing 'tag', 'name', etc.
         """
+        now = time.monotonic()
+        if self._languages_cache is not None:
+            cached_time, cached_data = self._languages_cache
+            if now - cached_time < 300:
+                logger.debug("Using cached languages list")
+                return cached_data
+
         endpoint = f"/v2/projects/{self.project_id}/languages"
         response = self._make_request("GET", endpoint)
         
         data = response.json()
         languages = data.get("_embedded", {}).get("languages", [])
         
+        self._languages_cache = (now, languages)
         logger.info(f"Fetched {len(languages)} languages from project")
         return languages
 
