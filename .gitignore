@@ -1,0 +1,6 @@
+logs
+reports
+backups
+.env
+
+__pycache__

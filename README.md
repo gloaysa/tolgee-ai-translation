@@ -35,14 +35,13 @@ A powerful, AI-driven automation tool for [Tolgee](https://tolgee.io) projects. 
 3.  **Configure Environment**:
     Create a `.env` file in the project root:
     ```ini
-    # Tolgee Creds
     TOLGEE_API_URL=http://localhost:8181  # or https://app.tolgee.io
     TOLGEE_API_KEY=tgpk_...                # Your Project API Key
     TOLGEE_PROJECT_ID=1                    # Your Project ID
 
-    # Groq Creds
-    GROQ_API_KEY=gsk_...
-    GROQ_MODEL=llama-3.3-70b-versatile
+    AI_PROVIDER_API_URL=https://api.groq.com/openai/v1/chat/completions
+    AI_API_KEY=gsk_...
+    AI_MODEL=llama-3.3-70b-versatile
 
     # Settings
     BASE_LANGUAGE=en
