@@ -3,7 +3,7 @@ Translation automation service.
 
 This module orchestrates the entire translation workflow:
 1. Fetch supported languages (if not specified)
-2. Fetch untranslated keys from Tolgee for each target language
+2. Fetch untranslated and outdated keys from Tolgee for each target language
 3. Batch the keys and send them to Groq AI for translation
 4. Upload the results back to Tolgee
 5. Tag the keys for review
@@ -57,67 +57,63 @@ class TranslationService:
 
         return chunks
 
-    def translate_language(self, target_language: str) -> Tuple[int, int, List[Dict]]:
+    def _translate_keys_streaming(
+        self, target_language: str, key_generator, desc: str
+    ) -> Tuple[int, int, List[Dict]]:
         """
-        Core Workflow: Streaming translation of keys for a specific language.
+        Shared streaming translation logic used by both missing and outdated passes.
 
-        Fetches a batch from Tolgee, translates it immediately, and uploads it.
-        This allows for interleaving IO and translation.
+        Fetches a batch from the given key generator, translates it immediately,
+        and uploads it. This allows for interleaving IO and translation.
 
         Args:
             target_language: Target language code (e.g., 'es')
+            key_generator: Generator yielding (batch, total_elements) tuples
+            desc: Progress bar description prefix
 
         Returns:
-            Tuple: (count_translated, count_total_untranslated, list_of_results)
+            Tuple: (count_translated, count_total, list_of_results)
         """
-        logger.info(f"Starting streaming translation for language: {target_language}")
-
         all_translations = {}
         translated_key_ids = []
         total_count = 0
         pbar = None
 
         try:
-            # Iterate through batches yielded by TolgeeClient
-            # consume=True allows us to process the dynamic queue (page 0 refills as we finish items)
-            for batch_index, (batch, total_elements) in enumerate(
-                self.tolgee.get_untranslated_keys_chunked(
-                    target_language, consume=True
-                ),
-                1,
-            ):
-                # Initialize progress bar on first batch
+            for batch_index, (batch, total_elements) in enumerate(key_generator, 1):
                 if pbar is None:
                     total_count = total_elements
-                    logger.info(f"Found {total_count} keys to translate")
+                    logger.info(f"Found {total_count} keys to translate ({desc})")
                     pbar = tqdm(
                         total=total_count,
-                        desc=f"Translating {target_language}",
+                        desc=f"{desc} {target_language}",
                         unit="key",
                     )
+                else:
+                    pbar.total = pbar.n + total_elements - total_count
+                    total_count = total_elements
 
                 logger.info(f"Processing batch {batch_index} (size: {len(batch)})")
 
                 try:
-                    # Prepare simple dict for Groq (Name -> Text)
                     groq_input = {
                         name: data["base_text"] for name, data in batch.items()
                     }
 
-                    # Translate batch using Groq
-                    multi_lang_translations = self.groq.translate_batch(
-                        groq_input, self.settings.base_language, [target_language]
-                    )
+                    all_chunk_translations = {}
+                    for chunk in self._chunk_dict(groq_input, self.settings.batch_size):
+                        chunk_translations = self.groq.translate_batch(
+                            chunk, self.settings.base_language, [target_language]
+                        )
+                        translations = chunk_translations.get(target_language, {})
+                        all_chunk_translations.update(translations)
 
-                    # Extract translations
-                    translations = multi_lang_translations.get(target_language, {})
-                    all_translations.update(translations)
+                    all_translations.update(all_chunk_translations)
 
-                    # Prepare upload payload
                     upload_payload = []
                     batch_ids = []
 
-                    for key_name, translated_text in translations.items():
+                    for key_name, translated_text in all_chunk_translations.items():
                         if key_name in batch:
                             key_id = batch[key_name]["id"]
 
@@ -128,7 +124,6 @@ class TranslationService:
 
                     translated_key_ids.extend(batch_ids)
 
-                    # Upload immediately
                     self.tolgee.upload_translations(target_language, upload_payload)
 
                     pbar.update(len(batch))
@@ -142,7 +137,6 @@ class TranslationService:
             if pbar:
                 pbar.close()
 
-        # 5. Add review labels (after all done)
         if translated_key_ids:
             try:
                 logger.info(
@@ -155,43 +149,86 @@ class TranslationService:
                 logger.error(f"Failed to add review labels: {e}")
 
         logger.info(
-            f"Translation complete for {target_language}: {len(all_translations)}/{total_count} keys"
+            f"{desc} complete for {target_language}: {len(all_translations)}/{total_count} keys"
         )
 
-        # Prepare results
-        # Note: We need to reconstruct the full map for reporting, or accumulate as we go.
-        # Simplification: We only report on what we successfully translated.
         results = []
         for key, text in all_translations.items():
-            # We don't have the original batch map anymore easily available for source text lookup
-            # without caching everything. Let's just store result.
             results.append(
                 {
                     "key": key,
                     "target_language": target_language,
                     "translated_text": text,
-                    "source_text": "N/A (Streaming Mode)",  # Optimization: Don't store full source map in memory
+                    "source_text": "N/A (Streaming Mode)",
                 }
             )
 
         return len(all_translations), total_count, results
 
-    def translate_all_languages(self) -> Dict[str, Tuple[int, int]]:
+    def translate_language(
+        self, target_language: str, mode: str = "all"
+    ) -> Tuple[int, int, List[Dict]]:
         """
-        Orchestration: Translate untranslated keys for ALL supported target languages.
+        Translate keys for a specific language. Supports two passes:
+        - missing: keys with no translation in the target language
+        - outdated: keys where base text changed after translation
+
+        Args:
+            target_language: Target language code (e.g., 'es')
+            mode: 'all' (both passes), 'missing' (untranslated only),
+                  'outdated' (stale only)
+
+        Returns:
+            Tuple: (count_translated, count_total, list_of_results)
+        """
+        logger.info(
+            f"Starting streaming translation for language: {target_language} (mode={mode})"
+        )
+
+        all_results = []
+        all_translations = {}
+        total_translated = 0
+        total_count = 0
+
+        if mode in ("missing", "all"):
+            gen = self.tolgee.get_untranslated_keys_chunked(
+                target_language, consume=True
+            )
+            tr, tc, res = self._translate_keys_streaming(
+                target_language, gen, "Missing"
+            )
+            total_translated += tr
+            total_count += tc
+            all_results.extend(res)
+
+        if mode in ("outdated", "all"):
+            gen = self.tolgee.get_outdated_keys_chunked(target_language, consume=True)
+            tr, tc, res = self._translate_keys_streaming(
+                target_language, gen, "Outdated"
+            )
+            total_translated += tr
+            total_count += tc
+            all_results.extend(res)
+
+        return total_translated, total_count, all_results
+
+    def translate_all_languages(self, mode: str = "all") -> Dict[str, Tuple[int, int]]:
+        """
+        Orchestration: Translate keys for ALL supported target languages.
 
         1. Fetch supported languages from Tolgee
         2. Iterate over each language and run `translate_language`
         3. Generate global reports
 
+        Args:
+            mode: 'all', 'missing', or 'outdated'
+
         Returns:
             Dictionary mapping language codes to (translated, total) stats
         """
-        # 1. Automatically get supported languages from Tolgee
         logger.info("Fetching supported languages from Tolgee...")
         try:
             languages_data = self.tolgee.get_languages()
-            # Filter out base language (we don't translate TO the source language)
             target_languages = [
                 lang["tag"]
                 for lang in languages_data
@@ -200,32 +237,29 @@ class TranslationService:
             logger.info(f"Found target languages: {target_languages}")
         except Exception as e:
             logger.error(f"Failed to fetch languages: {e}")
-            # Fallback to .env setting if API fails
             target_languages = self.settings.get_target_languages_list()
             logger.warning(f"Falling back to configured languages: {target_languages}")
 
         logger.info(
-            f"Starting translation for languages: {', '.join(target_languages)}"
+            f"Starting translation for languages: {', '.join(target_languages)} (mode={mode})"
         )
 
         summary_stats = {}
         all_results = []
 
-        # 2. Process each language
         for language in target_languages:
             print(f"\n{'=' * 60}")
             print(f"Processing language: {language.upper()}")
             print(f"{'=' * 60}\n")
 
             try:
-                translated, total, results = self.translate_language(language)
+                translated, total, results = self.translate_language(language, mode)
                 summary_stats[language] = (translated, total)
                 all_results.extend(results)
             except Exception as e:
                 logger.error(f"Failed to translate {language}: {e}")
                 summary_stats[language] = (0, 0)
 
-        # 3. Generate reports
         if all_results:
             self._generate_reports(all_results)
 
@@ -280,9 +314,9 @@ class TranslationService:
         except Exception as e:
             logger.error(f"Failed to generate Markdown report: {e}")
 
-    def get_translation_stats(self) -> Dict[str, Dict[str, int]]:
+    def get_translation_stats(self) -> Dict[str, Dict[str, Any]]:
         """
-        Get statistics on untranslated keys.
+        Get statistics on untranslated and outdated keys.
 
         Prioritizes languages defined in settings. If none are provided,
         dynamically fetches all available languages from Tolgee.
@@ -312,9 +346,12 @@ class TranslationService:
 
         for language in target_languages:
             untranslated = self.tolgee.get_untranslated_keys(language)
+            outdated = self.tolgee.get_outdated_keys(language)
             stats[language] = {
                 "untranslated_count": len(untranslated),
-                "sample_keys": list(untranslated.keys())[:5],  # First 5 keys as sample
+                "outdated_count": len(outdated),
+                "sample_keys": list(untranslated.keys())[:5],
+                "sample_outdated": list(outdated.keys())[:5],
             }
 
         return stats

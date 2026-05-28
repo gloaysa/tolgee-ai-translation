@@ -109,7 +109,7 @@ def check():
     """
     Check translation statistics to see what work needs to be done.
 
-    Displays a breakdown of untranslated keys for each configured language.
+    Displays a breakdown of untranslated and outdated keys for each configured language.
     """
     try:
         print(f"\n{Fore.YELLOW}{'=' * 60}{Style.RESET_ALL}")
@@ -124,23 +124,39 @@ def check():
             return
 
         total_untranslated = 0
+        total_outdated = 0
 
         for language, data in stats.items():
-            count = data["untranslated_count"]
-            total_untranslated += count
+            untranslated_count = data["untranslated_count"]
+            outdated_count = data["outdated_count"]
+            total_untranslated += untranslated_count
+            total_outdated += outdated_count
 
             print(f"{Fore.CYAN}Language: {language.upper()}{Style.RESET_ALL}")
-            print(f"  Untranslated keys: {Fore.YELLOW}{count}{Style.RESET_ALL}")
+            print(
+                f"  Untranslated keys: {Fore.YELLOW}{untranslated_count}{Style.RESET_ALL}"
+            )
+            print(
+                f"  Outdated keys:     {Fore.YELLOW}{outdated_count}{Style.RESET_ALL}"
+            )
 
-            if count > 0 and data["sample_keys"]:
-                print(f"  Sample keys:")
+            if untranslated_count > 0 and data["sample_keys"]:
+                print(f"  Sample untranslated keys:")
                 for key in data["sample_keys"][:3]:
+                    print(f"    • {key}")
+
+            if outdated_count > 0 and data["sample_outdated"]:
+                print(f"  Sample outdated keys:")
+                for key in data["sample_outdated"][:3]:
                     print(f"    • {key}")
 
             print()
 
         print(f"{Fore.YELLOW}{'=' * 60}{Style.RESET_ALL}")
-        print(f"Total untranslated: {Fore.YELLOW}{total_untranslated}{Style.RESET_ALL}")
+        print(
+            f"Total untranslated: {Fore.YELLOW}{total_untranslated}{Style.RESET_ALL}  |  "
+            f"Total outdated: {Fore.YELLOW}{total_outdated}{Style.RESET_ALL}"
+        )
         print(f"{Fore.YELLOW}{'=' * 60}{Style.RESET_ALL}\n")
 
     except Exception as e:
@@ -191,17 +207,45 @@ def backup():
     is_flag=True,
     help="Show what would be translated without actually doing it",
 )
-def translate(language: Optional[str], dry_run: bool):
+@click.option(
+    "--update-stale",
+    is_flag=True,
+    help="Only update outdated (stale) translations — keys where base text changed after translation",
+)
+@click.option(
+    "--only-translate",
+    is_flag=True,
+    help="Only translate missing keys — skip outdated translations",
+)
+def translate(
+    language: Optional[str], dry_run: bool, update_stale: bool, only_translate: bool
+):
     """
     Run the automated translation workflow.
 
-    1. Fetches untranslated keys
+    By default, translates both missing (untranslated) and outdated (stale) keys.
+    Use --update-stale or --only-translate to restrict to a single pass.
+
+    1. Fetches untranslated and/or outdated keys
     2. Sends to Groq AI
     3. Uploads translations
     4. Generates reports
     """
     try:
         settings = get_settings()
+
+        if update_stale and only_translate:
+            print(
+                f"\n{Fore.RED}Error: --update-stale and --only-translate are mutually exclusive.{Style.RESET_ALL}\n"
+            )
+            sys.exit(1)
+
+        if update_stale:
+            mode = "outdated"
+        elif only_translate:
+            mode = "missing"
+        else:
+            mode = "all"
 
         print(f"\n{Fore.YELLOW}{'=' * 60}{Style.RESET_ALL}")
         print(f"{Fore.YELLOW}Tolgee Translation Automation{Style.RESET_ALL}")
@@ -213,6 +257,7 @@ def translate(language: Optional[str], dry_run: bool):
         print(f"  Batch size: {settings.batch_size}")
         print(f"  Review label: {settings.review_label}")
         print(f"  Groq model: {settings.ai_model}")
+        print(f"  Mode: {Fore.YELLOW}{mode}{Style.RESET_ALL}")
 
         if dry_run:
             print(
@@ -224,7 +269,6 @@ def translate(language: Optional[str], dry_run: bool):
         service = TranslationService()
 
         if dry_run:
-            # Just show stats for dry run
             stats = service.get_translation_stats()
 
             print(f"{Fore.CYAN}Keys that would be translated:{Style.RESET_ALL}\n")
@@ -233,15 +277,23 @@ def translate(language: Optional[str], dry_run: bool):
                 if language and lang != language:
                     continue
 
-                count = data["untranslated_count"]
-                print(f"  {lang.upper()}: {Fore.YELLOW}{count} keys{Style.RESET_ALL}")
+                parts = []
+                if mode in ("missing", "all") and data["untranslated_count"]:
+                    parts.append(
+                        f"Missing: {Fore.YELLOW}{data['untranslated_count']}{Style.RESET_ALL}"
+                    )
+                if mode in ("outdated", "all") and data["outdated_count"]:
+                    parts.append(
+                        f"Outdated: {Fore.YELLOW}{data['outdated_count']}{Style.RESET_ALL}"
+                    )
+                if parts:
+                    print(f"  {lang.upper()}: {'  '.join(parts)}")
 
             print(
                 f"\n{Fore.GREEN}Dry run complete. Use without --dry-run to translate.{Style.RESET_ALL}\n"
             )
             return
 
-        # Confirm before proceeding
         if not click.confirm(
             f"\n{Fore.YELLOW}Start translation?{Style.RESET_ALL}", default=True
         ):
@@ -250,14 +302,12 @@ def translate(language: Optional[str], dry_run: bool):
 
         print()
 
-        # Run translation
         if language:
-            translated, total, _ = service.translate_language(language)
+            translated, total, _ = service.translate_language(language, mode)
             results = {language: (translated, total)}
         else:
-            results = service.translate_all_languages()
+            results = service.translate_all_languages(mode)
 
-        # Print summary
         print(f"\n{Fore.YELLOW}{'=' * 60}{Style.RESET_ALL}")
         print(f"{Fore.YELLOW}Translation Summary{Style.RESET_ALL}")
         print(f"{Fore.YELLOW}{'=' * 60}{Style.RESET_ALL}\n")
